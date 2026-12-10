@@ -32,21 +32,43 @@ def main():
     parser.add_argument('--seed', type=int, default=None)
     parser.add_argument('--epochs', type=int, default=None)
     parser.add_argument('--f1-mode', choices=['oracle', 'threshold'], default=None)
+    parser.add_argument('--prediction-head', choices=['linear', 'adaptive'], default=None)
     args = parser.parse_args()
+
+    if args.mode == 'eval' and not args.checkpoint:
+        parser.error('--checkpoint is required in eval mode')
 
     config = read_config(args.config)
     if args.seed is not None:
         config['seed'] = args.seed
     if args.epochs is not None:
         config['epochs'] = args.epochs
-    f1_mode = args.f1_mode or config.get('f1_mode', 'oracle')
-    config['f1_mode'] = f1_mode
-    config['f1_threshold'] = 0.5 if f1_mode == 'threshold' else None
 
     seed_everything(config['seed'])
     device = torch.device(args.device)
     if device.type == 'cuda':
         torch.cuda.set_device(device)
+
+    default_head = 'linear' if config.get('dataset') == 'vehicle' else 'adaptive'
+    prediction_head = args.prediction_head or config.get('prediction_head', default_head)
+    f1_mode = args.f1_mode or config.get('f1_mode', 'oracle')
+    if args.mode == 'eval':
+        state = torch.load(args.checkpoint, map_location=device, weights_only=True)
+        model_weights = state['model_state_dict']
+        if 'prediction_head.weight' in model_weights:
+            checkpoint_head = 'linear'
+        elif 'prediction_head.proj.weight' in model_weights:
+            checkpoint_head = 'adaptive'
+        else:
+            parser.error('cannot identify the prediction head in --checkpoint')
+        if args.prediction_head is not None and args.prediction_head != checkpoint_head:
+            parser.error(f'--checkpoint uses the {checkpoint_head} prediction head')
+        prediction_head = checkpoint_head
+        f1_mode = args.f1_mode or state.get('f1_mode', 'oracle')
+
+    config['prediction_head'] = prediction_head
+    config['f1_mode'] = f1_mode
+    config['f1_threshold'] = 0.5 if f1_mode == 'threshold' else None
 
     standard = Path(args.data_root) / 'standard'
     train_y = load_sparse(standard / 'train/code_y.npz')
@@ -59,6 +81,7 @@ def main():
         *priors,
         base_rates=base_rates,
         dropout=config['dropout'],
+        prediction_head=config['prediction_head'],
     ).to(device)
 
     output = Path(args.output)
@@ -69,18 +92,22 @@ def main():
         train_ds = Dataset(standard / 'train', config['batch_size'], device, shuffle=True)
         valid_ds = Dataset(standard / 'valid', config['batch_size'], device)
 
-        head_params = [
-            p for n, p in model.named_parameters()
-            if n.startswith('prediction_head.') and not n.startswith('prediction_head.proj.') and p.requires_grad
-        ]
-        backbone_params = [
-            p for n, p in model.named_parameters()
-            if (not n.startswith('prediction_head.') or n.startswith('prediction_head.proj.')) and p.requires_grad
-        ]
-        optimizer = torch.optim.AdamW([
-            {'params': head_params, 'lr': config.get('head_learning_rate', 5e-3), 'weight_decay': 1e-4},
-            {'params': backbone_params, 'lr': config['learning_rate'], 'weight_decay': config['weight_decay']},
-        ])
+        head_params = []
+        backbone_params = []
+        for name, param in model.named_parameters():
+            if not param.requires_grad:
+                continue
+            if (config['prediction_head'] == 'adaptive'
+                    and name.startswith('prediction_head.')
+                    and not name.startswith('prediction_head.proj.')):
+                head_params.append(param)
+            else:
+                backbone_params.append(param)
+        param_groups = []
+        if head_params:
+            param_groups.append({'params': head_params, 'lr': config.get('head_learning_rate', 5e-3), 'weight_decay': 1e-4})
+        param_groups.append({'params': backbone_params, 'lr': config['learning_rate'], 'weight_decay': config['weight_decay']})
+        optimizer = torch.optim.AdamW(param_groups)
 
         best = -1.0
         history = []
@@ -103,15 +130,8 @@ def main():
                     output / 'best_checkpoint.pt',
                 )
             (output / 'validation.json').write_text(json.dumps(history, indent=2), encoding='utf-8')
-        checkpoint = output / 'best_checkpoint.pt'
-    else:
-        if not args.checkpoint:
-            parser.error('--checkpoint is required in eval mode')
-        checkpoint = args.checkpoint
+        state = torch.load(output / 'best_checkpoint.pt', map_location=device, weights_only=True)
 
-    state = torch.load(checkpoint, map_location=device, weights_only=True)
-    if args.mode == 'eval' and args.f1_mode is None:
-        f1_mode = state.get('f1_mode', 'oracle')
     model.load_state_dict(state['model_state_dict'], strict=True)
 
     test_ds = Dataset(standard / 'test', config['batch_size'], device)

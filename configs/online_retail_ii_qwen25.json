@@ -1,5 +1,6 @@
 {
   "dataset": "online_retail_ii",
+  "prediction_head": "adaptive",
   "prompt_style": "retail",
   "seed": 50,
   "epochs": 40,

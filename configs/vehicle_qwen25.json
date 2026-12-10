@@ -1,5 +1,6 @@
 {
   "dataset": "vehicle",
+  "prediction_head": "linear",
   "prompt_style": "automotive",
   "seed": 50,
   "epochs": 40,

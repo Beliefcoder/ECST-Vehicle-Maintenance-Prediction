@@ -10,7 +10,7 @@ from .layers import (
 
 
 class Model(nn.Module):
-    def __init__(self, code_num, data_prior, semantic_prior, base_rates=None, dropout=0.47):
+    def __init__(self, code_num, data_prior, semantic_prior, base_rates=None, dropout=0.47, prediction_head='adaptive'):
         super().__init__()
         self.context_interaction = ContextInteractionLayer(code_num, hidden_dim=128, dropout=dropout)
         self.time_layer4 = nn.Linear(10, code_num)
@@ -28,7 +28,12 @@ class Model(nn.Module):
         self.residual_interaction_fusion = ResidualInteractionFusion(code_num, max(128, code_num // 2), dropout)
         self.sample_adaptive_fusion_transition_layer = SampleAdaptiveFusionTransitionLayer(code_num, 10, dropout=dropout)
         self.sample_adaptive_fusion_transition_layer.set_transition_matrices(data_prior, semantic_prior)
-        self.prediction_head = PredictionHead(code_num, data_prior, semantic_prior, base_rates=base_rates, dropout=dropout)
+        if prediction_head == 'linear':
+            self.prediction_head = nn.Linear(code_num, code_num)
+        elif prediction_head == 'adaptive':
+            self.prediction_head = PredictionHead(code_num, data_prior, semantic_prior, base_rates=base_rates, dropout=dropout)
+        else:
+            raise ValueError(f'Unknown prediction head: {prediction_head!r}')
 
     def forward(self, code_x, lengths):
         visits = code_x.float()
@@ -56,6 +61,8 @@ class Model(nn.Module):
 
         fused = self.tcrf(temporal, context, lengths)
         fused = self.residual_interaction_fusion(temporal, context, base_fused=fused)
+        if isinstance(self.prediction_head, nn.Linear):
+            return self.prediction_head(fused)
         return self.prediction_head(fused, visits, lengths)
 
 
