@@ -1,18 +1,20 @@
 import math
 import torch
 from torch import nn
-from .layers import SampleAdaptiveFusionTransitionLayer, ImprovedTCRF, ResidualInteractionFusion
-
-device = 'cuda'
+from .layers import (
+    SampleAdaptiveFusionTransitionLayer,
+    PredictionHead,
+    ImprovedTCRF,
+    ResidualInteractionFusion,
+)
 
 
 class Model(nn.Module):
-    def __init__(self, code_num, data_prior, semantic_prior, dropout=0.47):
+    def __init__(self, code_num, data_prior, semantic_prior, base_rates=None, dropout=0.47):
         super().__init__()
-        self.attention1 = SingleHeadAttentionLayer1(code_num, code_num, code_num, 50)
-        self.classifier = Classifier(code_num, code_num, dropout)
+        self.context_interaction = ContextInteractionLayer(code_num, hidden_dim=128, dropout=dropout)
         self.time_layer4 = nn.Linear(10, code_num)
-        self.retain = RETAIN(inputDimSize=code_num, embDimSize=100, hiddenDimSize=10, numClass=code_num)
+        self.retain = RETAIN(input_dim=code_num, hidden_dim=10)
         self.selfattention = SelfAttention(10)
         self.tcrf = ImprovedTCRF(code_num=code_num)
         self.window_weights = nn.Parameter(torch.ones(3) / 3)
@@ -26,16 +28,13 @@ class Model(nn.Module):
         self.residual_interaction_fusion = ResidualInteractionFusion(code_num, max(128, code_num // 2), dropout)
         self.sample_adaptive_fusion_transition_layer = SampleAdaptiveFusionTransitionLayer(code_num, 10, dropout=dropout)
         self.sample_adaptive_fusion_transition_layer.set_transition_matrices(data_prior, semantic_prior)
-        self.window_weights = nn.Parameter(torch.ones(3) / 3)
+        self.prediction_head = PredictionHead(code_num, data_prior, semantic_prior, base_rates=base_rates, dropout=dropout)
 
     def forward(self, code_x, lengths):
-        codes = self.retain(code_x, lengths)
-        contexts = []
-        for visits, length, context in zip(code_x, lengths, codes):
-            repeated = context.unsqueeze(0).expand(int(length), -1)
-            contexts.append(self.attention1(visits[:int(length)].float(), repeated, repeated).mean(0))
-        context = self.output2_norm(torch.vstack(contexts)) * self.output2_scale
         visits = code_x.float()
+        codes = self.retain(visits, lengths)
+        context = self.output2_norm(self.context_interaction(visits, codes, lengths)) * self.output2_scale
+
         positions = torch.arange(visits.size(1), device=visits.device)[None, :]
         mask = positions < lengths[:, None]
         packed = nn.utils.rnn.pack_padded_sequence(visits, lengths.cpu(), batch_first=True, enforce_sorted=False)
@@ -45,86 +44,71 @@ class Model(nn.Module):
         encoded = self.selfattention(encoded, mask=mask)
         encoded = self.sample_adaptive_fusion_transition_layer(encoded, mask=mask)
         encoded = self.layernorm2(encoded) * mask.unsqueeze(-1)
+
         windows = []
-        for window in [3, 10, None]:
+        for window in (3, 10, None):
             start = torch.zeros_like(lengths) if window is None else (lengths - window).clamp_min(0)
             window_mask = mask & (positions >= start[:, None])
             windows.append((encoded * window_mask.unsqueeze(-1)).sum(1))
         weights = self.window_weights.softmax(0)
-        temporal = self.time_layer4(sum(weight * values for weight, values in zip(weights, windows)))
+        temporal = self.time_layer4(sum(w * v for w, v in zip(weights, windows)))
         temporal = self.output1_norm(temporal) * self.output1_scale
-        fused, _ = self.tcrf(temporal, context, lengths)
+
+        fused = self.tcrf(temporal, context, lengths)
         fused = self.residual_interaction_fusion(temporal, context, base_fused=fused)
-        return self.classifier(fused)
+        return self.prediction_head(fused, visits, lengths)
 
 
 class RETAIN(nn.Module):
-
-    def __init__(self, inputDimSize=2813, embDimSize=100, hiddenDimSize=10, numClass=2813, dropout_rate=0.1):
-        super(RETAIN, self).__init__()
-        self.inputDimSize = inputDimSize
-        self.relu = torch.nn.ReLU()
-        self.inputDimSize = inputDimSize
-        self.RNN = torch.nn.GRU(input_size=inputDimSize, hidden_size=hiddenDimSize, num_layers=5, batch_first=True, bidirectional=False)
-        self.RNN1 = torch.nn.GRU(input_size=inputDimSize, hidden_size=hiddenDimSize, num_layers=5, batch_first=True, bidirectional=False)
-        self.W_emb = nn.Parameter(torch.rand((inputDimSize, embDimSize)).float(), requires_grad=True)
-        self.b_ema = nn.Parameter(torch.rand(embDimSize).float(), requires_grad=True)
-        self.w_a = nn.Parameter(torch.rand(hiddenDimSize, 1).float(), requires_grad=True)
-        self.b_a = nn.Parameter(torch.rand(1).float(), requires_grad=True)
-        self.w_a1 = nn.Parameter(torch.rand(hiddenDimSize, 1).float(), requires_grad=True)
-        self.b_a1 = nn.Parameter(torch.rand(1).float(), requires_grad=True)
-        self.dropout_rate = dropout_rate
-        self.W_output = nn.Parameter(torch.rand(embDimSize, numClass).float(), requires_grad=True)
-        self.b_output = nn.Parameter(torch.zeros(numClass).float(), requires_grad=True)
+    def __init__(self, input_dim, hidden_dim=10):
+        super().__init__()
+        self.rnn_alpha = nn.GRU(input_size=input_dim, hidden_size=hidden_dim, num_layers=5, batch_first=True)
+        self.rnn_beta = nn.GRU(input_size=input_dim, hidden_size=hidden_dim, num_layers=5, batch_first=True)
+        self.w_a = nn.Parameter(torch.rand(hidden_dim, 1))
+        self.b_a = nn.Parameter(torch.rand(1))
+        self.w_b = nn.Parameter(torch.rand(hidden_dim, 1))
+        self.b_b = nn.Parameter(torch.rand(1))
 
     def forward(self, x, visit_lens):
         mask = torch.arange(x.shape[1], device=x.device)[None, :] < visit_lens[:, None]
-        mask_attention = -1000000000.0 * (1 - mask.int()).unsqueeze(-1)
-        x = x.float()
-        self.W_emb = self.W_emb.float()
-        self.b_ema = self.b_ema.float()
-        x1 = self.relu(torch.matmul(x, self.W_emb) + self.b_ema)
-        (x2, _) = self.RNN(x)
-        a = nn.Softmax(dim=1)(torch.matmul(x2, self.w_a) + self.b_a + mask_attention)
-        (x3, _) = self.RNN1(x)
-        b = nn.Tanh()(torch.matmul(x3, self.w_a1) + self.b_a1)
-        c = torch.sum(a * b * x, dim=1)
-        return c
+        mask_attention = -1e9 * (1.0 - mask.float()).unsqueeze(-1)
+        h_a, _ = self.rnn_alpha(x)
+        alpha = torch.softmax(torch.matmul(h_a, self.w_a) + self.b_a + mask_attention, dim=1)
+        h_b, _ = self.rnn_beta(x)
+        beta = torch.tanh(torch.matmul(h_b, self.w_b) + self.b_b)
+        return torch.sum(alpha * beta * x, dim=1)
 
-class Classifier(nn.Module):
 
-    def __init__(self, input_size, output_size, dropout_rate=0.0):
+class ContextInteractionLayer(nn.Module):
+    def __init__(self, code_num, hidden_dim=128, dropout=0.1):
         super().__init__()
-        self.linear = nn.Linear(input_size, output_size)
-        self.dropout = nn.Dropout(p=dropout_rate)
+        self.fc_x = nn.Linear(code_num, hidden_dim)
+        self.fc_c = nn.Linear(code_num, hidden_dim, bias=False)
+        self.fc_mul = nn.Linear(code_num, hidden_dim, bias=False)
+        self.fc_diff = nn.Linear(code_num, hidden_dim, bias=False)
+        self.post = nn.Sequential(
+            nn.LayerNorm(hidden_dim),
+            nn.ReLU(),
+            nn.Dropout(dropout),
+            nn.Linear(hidden_dim, code_num),
+        )
 
-    def forward(self, x):
-        output = self.dropout(x)
-        output = self.linear(output)
-        return output
+    def forward(self, visits, global_context, lengths):
+        mask = (torch.arange(visits.size(1), device=visits.device)[None, :] < lengths[:, None]).float()
+        ctx = global_context.unsqueeze(1)
+        h = (
+            self.fc_x(visits)
+            + self.fc_c(ctx)
+            + self.fc_mul(visits * ctx)
+            + self.fc_diff(torch.abs(visits - ctx))
+        )
+        out = self.post(h) * mask.unsqueeze(-1)
+        return out.sum(dim=1) / lengths.float().unsqueeze(-1).clamp_min(1.0)
 
-class SingleHeadAttentionLayer1(nn.Module):
-
-    def __init__(self, query_size, key_size, value_size, attention_size):
-        super().__init__()
-        self.attention_size = attention_size
-        self.dense_q = nn.Linear(query_size, attention_size)
-        self.dense_k = nn.Linear(key_size, attention_size)
-        self.dense_v = nn.Linear(value_size, value_size)
-
-    def forward(self, q, k, v):
-        query = self.dense_q(q.float())
-        key = self.dense_k(k.float())
-        value = self.dense_v(v.float())
-        g = torch.div(torch.matmul(query, key.T), math.sqrt(self.attention_size))
-        score = torch.softmax(g, dim=-1)
-        output = torch.sum(torch.unsqueeze(score, dim=-1) * value, dim=-2)
-        return output
 
 class SelfAttention(nn.Module):
-
     def __init__(self, embed_size):
-        super(SelfAttention, self).__init__()
+        super().__init__()
         self.embed_size = embed_size
         self.values = nn.Linear(embed_size, embed_size, bias=False)
         self.keys = nn.Linear(embed_size, embed_size, bias=False)
@@ -132,22 +116,16 @@ class SelfAttention(nn.Module):
         self.fc_out = nn.Linear(embed_size, embed_size)
 
     def forward(self, x, mask=None):
-        (N, seq_length, embed_size) = x.shape
         values = self.values(x)
         keys = self.keys(x)
         queries = self.queries(x)
-        energy = torch.bmm(queries, keys.transpose(1, 2))
-        energy = energy / embed_size ** (1 / 2)
+        energy = torch.bmm(queries, keys.transpose(1, 2)) / math.sqrt(self.embed_size)
         if mask is not None:
-            key_mask = mask.unsqueeze(1)
-            energy = energy.masked_fill(~key_mask, float('-inf'))
-        attention = torch.softmax(energy, dim=2)
-        attention = torch.nan_to_num(attention, nan=0.0)
+            energy = energy.masked_fill(~mask.unsqueeze(1), float('-inf'))
+        attention = torch.nan_to_num(torch.softmax(energy, dim=2), nan=0.0)
         if mask is not None:
-            query_mask = mask.unsqueeze(-1).to(attention.dtype)
-            attention = attention * query_mask
-        out = torch.bmm(attention, values)
-        out = self.fc_out(out)
+            attention = attention * mask.unsqueeze(-1).to(attention.dtype)
+        out = self.fc_out(torch.bmm(attention, values))
         if mask is not None:
             out = out * mask.unsqueeze(-1).to(out.dtype)
         return out

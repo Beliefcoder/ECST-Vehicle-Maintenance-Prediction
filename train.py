@@ -3,10 +3,12 @@ import json
 from pathlib import Path
 
 import numpy as np
+if not hasattr(np, 'object'):
+    np.object = object
 import torch
 
-import models.model as model_module
 from metrics import evaluate
+from models.model import Model
 from utils import Dataset, load_priors, load_sparse, read_config, seed_everything
 
 
@@ -20,68 +22,108 @@ def predict(model, data):
 
 
 def main():
-    parser = argparse.ArgumentParser()
-    parser.add_argument('--config', default='configs/salt_qwen25.json')
-    parser.add_argument('--data-root', default='data/qwen25')
-    parser.add_argument('--output', default='outputs/salt_seed50')
+    parser = argparse.ArgumentParser(description='Train or evaluate ECST.')
+    parser.add_argument('--config', default='configs/vehicle_qwen25.json')
+    parser.add_argument('--data-root', default='data/vehicle')
+    parser.add_argument('--output', default='outputs/ecst_seed50')
     parser.add_argument('--device', default='cuda:0')
     parser.add_argument('--mode', choices=['train', 'eval'], default='train')
-    parser.add_argument('--checkpoint')
+    parser.add_argument('--checkpoint', default=None)
+    parser.add_argument('--seed', type=int, default=None)
+    parser.add_argument('--epochs', type=int, default=None)
     parser.add_argument('--f1-mode', choices=['oracle', 'threshold'], default=None)
     args = parser.parse_args()
+
     config = read_config(args.config)
+    if args.seed is not None:
+        config['seed'] = args.seed
+    if args.epochs is not None:
+        config['epochs'] = args.epochs
     f1_mode = args.f1_mode or config.get('f1_mode', 'oracle')
     config['f1_mode'] = f1_mode
     config['f1_threshold'] = 0.5 if f1_mode == 'threshold' else None
+
     seed_everything(config['seed'])
     device = torch.device(args.device)
     if device.type == 'cuda':
         torch.cuda.set_device(device)
-    model_module.device = device
-    priors = load_priors(args.data_root)
-    model = model_module.Model(priors[0].shape[0], *priors, dropout=config['dropout']).to(device)
+
     standard = Path(args.data_root) / 'standard'
-    frequency = load_sparse(standard / 'train/code_y.npz').sum(0)
+    train_y = load_sparse(standard / 'train/code_y.npz')
+    frequency = train_y.sum(0)
+    base_rates = train_y.mean(0)
+    priors = load_priors(args.data_root)
+
+    model = Model(
+        priors[0].shape[0],
+        *priors,
+        base_rates=base_rates,
+        dropout=config['dropout'],
+    ).to(device)
+
     output = Path(args.output)
     output.mkdir(parents=True, exist_ok=False)
-    (output / 'config.json').write_text(json.dumps(config, indent=2))
+    (output / 'config.json').write_text(json.dumps(config, indent=2), encoding='utf-8')
+
     if args.mode == 'train':
-        train = Dataset(standard / 'train', config['batch_size'], device, shuffle=True)
-        valid = Dataset(standard / 'valid', config['batch_size'], device)
-        optimizer = torch.optim.AdamW(model.parameters(), lr=config['learning_rate'], weight_decay=config['weight_decay'])
+        train_ds = Dataset(standard / 'train', config['batch_size'], device, shuffle=True)
+        valid_ds = Dataset(standard / 'valid', config['batch_size'], device)
+
+        head_params = [
+            p for n, p in model.named_parameters()
+            if n.startswith('prediction_head.') and not n.startswith('prediction_head.proj.') and p.requires_grad
+        ]
+        backbone_params = [
+            p for n, p in model.named_parameters()
+            if (not n.startswith('prediction_head.') or n.startswith('prediction_head.proj.')) and p.requires_grad
+        ]
+        optimizer = torch.optim.AdamW([
+            {'params': head_params, 'lr': config.get('head_learning_rate', 5e-3), 'weight_decay': 1e-4},
+            {'params': backbone_params, 'lr': config['learning_rate'], 'weight_decay': config['weight_decay']},
+        ])
+
         best = -1.0
         history = []
         for epoch in range(1, config['epochs'] + 1):
             model.train()
-            for visits, lengths, labels in train:
+            for visits, lengths, labels in train_ds:
                 optimizer.zero_grad(set_to_none=True)
                 loss = torch.nn.functional.binary_cross_entropy_with_logits(model(visits, lengths), labels)
                 loss.backward()
-                torch.nn.utils.clip_grad_norm_(model.parameters(), .5)
+                torch.nn.utils.clip_grad_norm_(model.parameters(), 0.5)
                 optimizer.step()
-            train.on_epoch_end()
-            metrics = evaluate(valid.labels, predict(model, valid), frequency, f1_mode=f1_mode)
+            train_ds.on_epoch_end()
+            metrics = evaluate(valid_ds.labels, predict(model, valid_ds), frequency, f1_mode=f1_mode)
             history.append({'epoch': epoch, **metrics})
             print(history[-1], flush=True)
             if metrics['W-F1'] > best:
                 best = metrics['W-F1']
-                torch.save({'epoch': epoch, 'model_state_dict': model.state_dict(), 'best_f1': best, 'f1_mode': f1_mode}, output / 'best_checkpoint.pt')
-            (output / 'validation.json').write_text(json.dumps(history, indent=2))
+                torch.save(
+                    {'epoch': epoch, 'model_state_dict': model.state_dict(), 'best_f1': best, 'f1_mode': f1_mode},
+                    output / 'best_checkpoint.pt',
+                )
+            (output / 'validation.json').write_text(json.dumps(history, indent=2), encoding='utf-8')
         checkpoint = output / 'best_checkpoint.pt'
     else:
         if not args.checkpoint:
             parser.error('--checkpoint is required in eval mode')
         checkpoint = args.checkpoint
+
     state = torch.load(checkpoint, map_location=device, weights_only=True)
-    checkpoint_mode = state.get('f1_mode', 'oracle')
     if args.mode == 'eval' and args.f1_mode is None:
-        f1_mode = checkpoint_mode
+        f1_mode = state.get('f1_mode', 'oracle')
     model.load_state_dict(state['model_state_dict'], strict=True)
-    test = Dataset(standard / 'test', config['batch_size'], device)
-    scores = predict(model, test)
-    result = {'epoch': state['epoch'], 'f1_mode': f1_mode, 'f1_threshold': 0.5 if f1_mode == 'threshold' else None, **evaluate(test.labels, scores, frequency, f1_mode=f1_mode)}
-    np.savez_compressed(output / 'test_predictions.npz', scores=scores, labels=test.labels)
-    (output / 'test_metrics.json').write_text(json.dumps(result, indent=2))
+
+    test_ds = Dataset(standard / 'test', config['batch_size'], device)
+    scores = predict(model, test_ds)
+    result = {
+        'epoch': state['epoch'],
+        'f1_mode': f1_mode,
+        'f1_threshold': 0.5 if f1_mode == 'threshold' else None,
+        **evaluate(test_ds.labels, scores, frequency, f1_mode=f1_mode),
+    }
+    np.savez_compressed(output / 'test_predictions.npz', scores=scores, labels=test_ds.labels)
+    (output / 'test_metrics.json').write_text(json.dumps(result, indent=2), encoding='utf-8')
     print(result, flush=True)
 
 

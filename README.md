@@ -1,57 +1,106 @@
-# ECST
+<h1 align="center"><img src="pic/vehicle-maintenance.png" alt="" width="65" height="65" align="absmiddle"> ECST: Empirically Calibrated Semantic Transitions for Sparse Vehicle Maintenance Event Prediction</h1>
 
-## Installation
+## 💡 Highlights
 
-Run from the repository root:
+<p align="center">
+  <img src="pic/2.png" alt="ECST workflow for calibrating semantic transitions and fusing two transition priors for prediction" width="950">
+</p>
 
-```bash
-conda create -n salt python=3.10 -y
-conda activate salt
-pip install -r requirements.txt
-```
+- Empirical calibration of LLM semantics extends relations beyond historical data.
+- Adaptive prior fusion enhances representations of heterogeneous service histories.
+- Offline semantic priors reduce online inference costs by avoiding LLM calls.
+- Outperforms baselines on 4,000 vehicles, improving long-tailed event prediction.
+- Cross-backbone and public retail experiments support framework generalizability.
 
+## 🛠 Preparation
 
-
-## Model Setup
-
-Download the **Qwen/Qwen2.5-7B base model** (not Instruct) and place all model files in `models/Qwen2.5-7B/`, including the configuration, tokenizer, weight shards, and index files. Alternatively, specify another location with `--model-path`.
-
-## Running
-
-Place `ADMISSIONS.csv`, `DIAGNOSES_ICD.csv`, and `code_description_map.json` in `data/raw/`, then run from the repository root:
+Run the commands from the repository root.
 
 ```bash
-python preprocess/build_dataset.py
-python preprocess/build_data_prior.py
-python preprocess/build_semantic_prior_qwen25.py --model-path models/Qwen2.5-7B --device cuda:0
-python train.py --device cuda:0 --output outputs/salt_seed50
+conda create -n ecst python=3.10 -y
+conda activate ecst
+python -m pip install -r requirements.txt
 ```
 
-## Data Format and Field Mapping
+Download the base [Qwen2.5-7B](https://huggingface.co/Qwen/Qwen2.5-7B) model and place the tokenizer, configuration, and weights in `models/Qwen2.5-7B/`. If you store the model elsewhere, pass that directory to `--model-path`.
 
-The preprocessing interface retains legacy healthcare-style filenames and column names for compatibility with the reused sequence-processing code. In the vehicle-maintenance task, these fields are interpreted as follows; their names do not denote hospital admissions or medical diagnoses.
+For **vehicle maintenance**, contact the authors for data access and place these files in `data/raw/`. The loader uses the legacy field names shown below.
 
-| File | Field | Meaning in this task |
-|---|---|---|
-| `ADMISSIONS.csv` | `SUBJECT_ID` | De-identified vehicle identifier |
-| `ADMISSIONS.csv` | `HADM_ID` | Maintenance-visit identifier |
-| `ADMISSIONS.csv` | `ADMITTIME` | Maintenance-visit timestamp used for chronological ordering |
-| `DIAGNOSES_ICD.csv` | `HADM_ID` | Maintenance-visit identifier linking an event to its visit |
-| `DIAGNOSES_ICD.csv` | `ICD9_CODE` | Maintenance-event label code; it is not interpreted as an ICD-9 diagnosis code |
-| `code_description_map.json` | `code_to_part` | Mapping from maintenance-event codes to component or event names |
+| File | Required fields |
+| --- | --- |
+| `ADMISSIONS.csv` | `SUBJECT_ID` identifies the vehicle, `HADM_ID` identifies the visit, and `ADMITTIME` gives its timestamp. |
+| `DIAGNOSES_ICD.csv` | `HADM_ID` links an event to its visit, and `ICD9_CODE` contains the maintenance-event code. |
+| `code_description_map.json` | `code_to_part` maps maintenance-event codes to component or event descriptions. |
 
-The loader groups visits by vehicle, orders them by timestamp, and represents each visit as a multi-hot maintenance-event vector. Vehicles with at least five eligible visits are retained. The final visit supplies the prediction target; preceding visits supply the historical input. Splitting is performed at vehicle level.
+For **Online Retail II**, download `online_retail_II.xlsx` from the [UCI Machine Learning Repository](https://archive.ics.uci.edu/dataset/502/online%2Bretail%2Bii) and place it in `data/raw/`.
 
-Examples from the supplied vehicle-label metadata are shown below. English translations are provided for readability; the Chinese names are the metadata values used to construct semantic-encoder inputs.
+**File organization**
 
-| Label code | Metadata name | English translation |
-|---|---|---|
-| `C0001` | 机油滤清器 | Engine oil filter |
-| `C0003` | 机油 | Engine oil |
-| `C0103` | 喷油器 | Fuel injector |
-| `C0209` | 涡轮增压器 | Turbocharger |
-| `C0241` | 发动机水泵 | Engine water pump |
+```text
+ECST/
+├── configs/
+│   ├── online_retail_ii_qwen25.json
+│   └── vehicle_qwen25.json
+├── models/
+│   ├── __init__.py
+│   ├── layers.py
+│   └── model.py
+├── preprocess/
+│   ├── build_data_prior.py
+│   ├── build_dataset.py
+│   ├── build_online_retail_ii.py
+│   └── build_semantic_prior_qwen25.py
+├── pic/
+│   ├── 2.png
+│   └── vehicle-maintenance.png
+├── LICENSE
+├── metrics.py
+├── README.md
+├── requirements.txt
+├── train.py
+└── utils.py
+```
 
-These examples document the label semantics and interface mapping; they do not independently establish the provenance of the underlying records. Dataset provenance and access should be confirmed with the authors.
+## 🚀 Quick Start
 
-Please contact the authors to obtain the data.
+Choose a dataset and run its preprocessing commands in order. Each block builds the train, validation, and test splits, followed by the empirical prior (`transition_T_decay_multi.npz`) and calibrated semantic prior (`transition_T_llm.npz`).
+
+**Vehicle maintenance**
+
+```bash
+python preprocess/build_dataset.py --raw data/raw --output data/vehicle
+python preprocess/build_data_prior.py --data-root data/vehicle --config configs/vehicle_qwen25.json
+python preprocess/build_semantic_prior_qwen25.py --data-root data/vehicle --config configs/vehicle_qwen25.json --model-path models/Qwen2.5-7B --device cuda:0
+```
+
+**Online Retail II**
+
+```bash
+python preprocess/build_online_retail_ii.py --raw data/raw/online_retail_II.xlsx --output data/online_retail_ii --config configs/online_retail_ii_qwen25.json
+python preprocess/build_data_prior.py --data-root data/online_retail_ii --config configs/online_retail_ii_qwen25.json
+python preprocess/build_semantic_prior_qwen25.py --data-root data/online_retail_ii --config configs/online_retail_ii_qwen25.json --model-path models/Qwen2.5-7B --device cuda:0
+```
+
+## 🎯 Training
+
+Run the command for your prepared dataset. Each run requires a new output directory.
+
+```bash
+# Vehicle maintenance
+python train.py --config configs/vehicle_qwen25.json --data-root data/vehicle --device cuda:0 --output outputs/vehicle_seed50
+
+# Online Retail II
+python train.py --config configs/online_retail_ii_qwen25.json --data-root data/online_retail_ii --device cuda:0 --output outputs/online_retail_ii_seed50
+```
+
+Training saves `best_checkpoint.pt` based on validation weighted F1 and evaluates that checkpoint on the test split. The output directory contains `validation.json`, `test_metrics.json`, and `test_predictions.npz`.
+
+To evaluate a saved vehicle checkpoint separately, use the same data and configuration with a fresh output directory.
+
+```bash
+python train.py --mode eval --config configs/vehicle_qwen25.json --data-root data/vehicle --device cuda:0 --checkpoint outputs/vehicle_seed50/best_checkpoint.pt --output outputs/vehicle_eval
+```
+
+## 🔑 License
+
+This project is released under the [Apache 2.0 license](LICENSE).
