@@ -31,7 +31,10 @@ def main():
     parser.add_argument('--checkpoint', default=None)
     parser.add_argument('--seed', type=int, default=None)
     parser.add_argument('--epochs', type=int, default=None)
-    parser.add_argument('--f1-mode', choices=['oracle', 'threshold'], default=None)
+    parser.add_argument(
+        '--f1-mode', choices=['oracle', 'threshold'], default=None,
+        help='Override the W-F1 mode for validation and testing. Defaults to threshold for validation and oracle for testing.',
+    )
     parser.add_argument('--prediction-head', choices=['linear', 'adaptive'], default=None)
     args = parser.parse_args()
 
@@ -51,7 +54,10 @@ def main():
 
     default_head = 'linear' if config.get('dataset') == 'vehicle' else 'adaptive'
     prediction_head = args.prediction_head or config.get('prediction_head', default_head)
-    f1_mode = args.f1_mode or config.get('f1_mode', 'oracle')
+    test_f1_mode = args.f1_mode or 'oracle'
+    f1_mode = test_f1_mode
+    if args.mode == 'train':
+        f1_mode = args.f1_mode or config.get('f1_mode', 'threshold')
     if args.mode == 'eval':
         state = torch.load(args.checkpoint, map_location=device, weights_only=True)
         model_weights = state['model_state_dict']
@@ -64,7 +70,6 @@ def main():
         if args.prediction_head is not None and args.prediction_head != checkpoint_head:
             parser.error(f'--checkpoint uses the {checkpoint_head} prediction head')
         prediction_head = checkpoint_head
-        f1_mode = args.f1_mode or state.get('f1_mode', 'oracle')
 
     config['prediction_head'] = prediction_head
     config['f1_mode'] = f1_mode
@@ -138,9 +143,9 @@ def main():
     scores = predict(model, test_ds)
     result = {
         'epoch': state['epoch'],
-        'f1_mode': f1_mode,
-        'f1_threshold': 0.5 if f1_mode == 'threshold' else None,
-        **evaluate(test_ds.labels, scores, frequency, f1_mode=f1_mode),
+        'f1_mode': test_f1_mode,
+        'f1_threshold': 0.5 if test_f1_mode == 'threshold' else None,
+        **evaluate(test_ds.labels, scores, frequency, f1_mode=test_f1_mode),
     }
     np.savez_compressed(output / 'test_predictions.npz', scores=scores, labels=test_ds.labels)
     (output / 'test_metrics.json').write_text(json.dumps(result, indent=2), encoding='utf-8')
